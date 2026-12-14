@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JP TikTok Sub Studio — Phụ đề Furigana Karaoke &amp; Shadow Reading</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">日</div>
+      <div>
+        <h1>JP TikTok Sub Studio</h1>
+        <p>Tạo video TikTok phụ đề Furigana · Karaoke · Romaji · Tiếng Việt</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="btnApiKey" class="btn btn-secondary">
+        <span id="apiKeyDot" class="status-dot"></span>
+        <span id="apiKeyLabel">Cài đặt Gemini API Key</span>
+      </button>
+      <label class="btn btn-primary upload-btn">
+        <input id="videoInput" type="file" accept="video/*" hidden />
+        + Tải video tiếng Nhật
+      </label>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Column: Live 9:16 TikTok Preview -->
+    <section class="preview-pane">
+      <div class="preview-header">
+        <span class="pane-title">Xem trước TikTok (1080×1920)</span>
+        <label class="checkbox-inline">
+          <input id="chkSafeZone" type="checkbox" />
+          <span>Khung an toàn TikTok</span>
+        </label>
+      </div>
+
+      <div id="phoneFrame" class="phone-frame">
+        <canvas id="previewCanvas" width="1080" height="1920"></canvas>
+        <div id="emptyDropZone" class="empty-dropzone">
+          <div class="drop-icon">🎬</div>
+          <h3>Kéo thả video tiếng Nhật vào đây</h3>
+          <p>Hỗ trợ MP4, MOV, WebM (video ngang, vuông hoặc dọc 9:16)</p>
+          <label class="btn btn-primary" style="margin-top: 12px; cursor: pointer;">
+            <input id="videoInputCenter" type="file" accept="video/*" hidden />
+            Chọn video từ máy tính
+          </label>
+        </div>
+      </div>
+
+      <video id="sourceVideo" playsinline crossorigin="anonymous" hidden></video>
+
+      <div class="transport-bar">
+        <button id="btnPlayPause" class="btn btn-icon" disabled title="Phát / Tạm dừng">▶</button>
+        <input id="scrubber" type="range" min="0" max="100" step="0.01" value="0" disabled />
+        <span id="timeDisplay" class="time-display">00:00 / 00:00</span>
+        <select id="previewSpeed" class="speed-select" title="Tốc độ nghe thử">
+          <option value="0.75">0.75x</option>
+          <option value="0.85">0.85x (Shadow)</option>
+          <option value="1" selected>1.0x</option>
+          <option value="1.25">1.25x</option>
+        </select>
+      </div>
+
+      <div class="export-box">
+        <button id="btnExport" class="btn btn-accent btn-full" disabled>
+          Xuất Video TikTok (MP4 1080×1920)
+        </button>
+        <div id="exportProgressWrap" class="progress-wrap hidden">
+          <div class="progress-track">
+            <div id="exportProgressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="exportProgressText" class="progress-text">Đang chuẩn bị...</div>
+        </div>
+        <a id="downloadLink" class="btn btn-success btn-full hidden" href="#" download>
+          ⬇ Tải video MP4 hoàn chỉnh về máy
+        </a>
+      </div>
+    </section>
+
+    <!-- Right Column: Subtitles + Style Tabs -->
+    <section class="editor-pane">
+      <div class="tabs-bar">
+        <button class="tab-btn active" data-tab="subtitles">1. Phụ đề &amp; Karaoke</button>
+        <button class="tab-btn" data-tab="style">2. Giao diện &amp; Phong cách</button>
+      </div>
+
+      <!-- TAB 1: SUBTITLES -->
+      <div id="tab-subtitles" class="tab-content active">
+        <div class="ai-toolbar">
+          <button id="btnAnalyzeAI" class="btn btn-primary" disabled>
+            ✨ Tự động nghe, gắn Furigana &amp; dịch (Gemini AI)
+          </button>
+          <div class="toolbar-secondary">
+            <button id="btnAddSegment" class="btn btn-secondary" disabled>+ Thêm câu</button>
+            <button id="btnDownloadSrt" class="btn btn-secondary" disabled>Xuất .SRT</button>
+            <button id="btnExportJson" class="btn btn-secondary" disabled>Lưu JSON</button>
+            <label class="btn btn-secondary" style="cursor:pointer;">
+              Nhập JSON
+              <input id="importJsonInput" type="file" accept=".json" hidden />
+            </label>
+          </div>
+        </div>
+
+        <div id="analyzeProgressWrap" class="progress-wrap hidden">
+          <div class="progress-track">
+            <div id="analyzeProgressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="analyzeProgressText" class="progress-text">Đang phân tích...</div>
+        </div>
+
+        <div id="segmentsList" class="segments-list">
+          <div class="empty-segments">
+            Tải video tiếng Nhật lên rồi bấm <strong>✨ Tự động nghe, gắn Furigana &amp; dịch</strong> để AI tự động tách câu, gắn Furigana, Romaji, dịch tiếng Việt và đồng bộ từng từ Karaoke.
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: STYLE & LAYOUT -->
+      <div id="tab-style" class="tab-content">
+        <div class="style-grid">
+          <div class="control-group">
+            <label class="group-label">Bố cục video (Layout)</label>
+            <div class="pill-group" data-config="layout">
+              <button type="button" class="pill active" data-value="framed">Khung kem (Giống mẫu)</button>
+              <button type="button" class="pill" data-value="fullscreen">Toàn màn hình 9:16</button>
+              <button type="button" class="pill" data-value="split">Chia đôi trên / dưới</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label class="group-label">Bảng màu (Theme)</label>
+            <div class="pill-group" data-config="theme">
+              <button type="button" class="pill active" data-value="cream">Kem ấm (IPPO)</button>
+              <button type="button" class="pill" data-value="dark">Tối hiện đại</button>
+              <button type="button" class="pill" data-value="sakura">Hồng Sakura</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label class="group-label">Kiểu Highlight đồng bộ thoại</label>
+            <div class="pill-group" data-config="highlightStyle">
+              <button type="button" class="pill active" data-value="karaoke-pill">Karaoke Pill nổi</button>
+              <button type="button" class="pill" data-value="karaoke-fill">Karaoke Tô màu chạy chữ</button>
+              <button type="button" class="pill" data-value="shadow-reading">Shadow Reading (Gạch chân + Câu tiếp)</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label class="group-label">Khớp khung hình video</label>
+            <div class="pill-group" data-config="videoFit">
+              <button type="button" class="pill active" data-value="contain">Giữ nguyên tỉ lệ + Nền mờ</button>
+              <button type="button" class="pill" data-value="cover">Cắt vừa khít khung</button>
+            </div>
+          </div>
+
+          <div class="control-group two-col">
+            <div>
+              <label class="group-label">Logo góc trên (Cố định)</label>
+              <div style="display:flex; gap:10px; align-items:center;">
+                <img src="/assets/ippo-logo.jpg" alt="IPPO Logo" style="width:40px;height:40px;border-radius:50%;object-fit:cover;border:1px solid rgba(255,232,204,0.25);" />
+                <span style="font-size:12px;color:#b5a391;">IPPO NIHONGO (Đã fix cứng)</span>
+              </div>
+              <input id="logoInput" type="file" accept="image/*" hidden />
+              <button id="btnClearLogo" type="button" hidden></button>
+            </div>
+            <div>
+              <label class="group-label">Tốc độ khi xuất video</label>
+              <select id="cfgPlaybackRate" class="input-field">
+                <option value="1">1.0x (Bình thường)</option>
+                <option value="0.9">0.9x (Chậm nhẹ)</option>
+                <option value="0.85">0.85x (Shadow Reading)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="control-group two-col">
+            <div>
+              <label class="group-label">Tên kênh góc trên (Cố định)</label>
+              <input id="cfgBrandName" class="input-field" type="text" value="IppoNihongoShadowing" readonly style="opacity:0.8;cursor:not-allowed;" />
+            </div>
+            <div>
+              <label class="group-label">Mô tả nhỏ dưới tên (Cố định)</label>
+              <input id="cfgBrandSub" class="input-field" type="text" value="ShadowingJapanese" readonly style="opacity:0.8;cursor:not-allowed;" />
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label class="group-label">Thành phần hiển thị</label>
+            <div class="toggles-grid">
+              <label class="toggle-item"><input id="cfgShowFurigana" type="checkbox" checked /><span>Hiện Furigana</span></label>
+              <label class="toggle-item"><input id="cfgShowRomaji" type="checkbox" checked /><span>Hiện Romaji</span></label>
+              <label class="toggle-item"><input id="cfgShowVietnamese" type="checkbox" checked /><span>Hiện dịch tiếng Việt</span></label>
+              <label class="toggle-item"><input id="cfgShowProgressBar" type="checkbox" checked /><span>Hiện thanh đếm câu</span></label>
+              <label class="toggle-item"><input id="cfgShowHeader" type="checkbox" checked /><span>Hiện Logo &amp; Tên kênh</span></label>
+              <label class="toggle-item"><input id="cfgShowCounterBadge" type="checkbox" checked /><span>Hiện số câu (01/05)</span></label>
+            </div>
+          </div>
+
+          <div class="control-group two-col">
+            <div>
+              <label class="group-label">Cỡ chữ tiếng Nhật: <span id="valJpSize">56</span>px</label>
+              <input id="cfgJpFontSize" type="range" min="40" max="88" value="56" />
+            </div>
+            <div>
+              <label class="group-label">Cỡ chữ tiếng Việt: <span id="valViSize">40</span>px</label>
+              <input id="cfgViFontSize" type="range" min="26" max="60" value="40" />
+            </div>
+          </div>
+
+          <div class="control-group two-col">
+            <div>
+              <label class="group-label">Cỡ chữ Romaji: <span id="valRomajiSize">28</span>px</label>
+              <input id="cfgRomajiFontSize" type="range" min="18" max="42" value="28" />
+            </div>
+            <div>
+              <label class="group-label">Vị trí dọc thẻ phụ đề: <span id="valYOffset">0</span>px</label>
+              <input id="cfgYOffset" type="range" min="-220" max="220" step="10" value="0" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- API Key Modal -->
+  <div id="apiKeyModal" class="modal hidden">
+    <div class="modal-card">
+      <h3>Cài đặt Gemini API Key</h3>
+      <p>API Key được lưu cục bộ trong file <code>.env</code> trên máy của bạn để gọi Gemini 3.5 Transcribe &amp; Gemini 4 Hydrogen.</p>
+      <input id="apiKeyInput" class="input-field" type="password" placeholder="AIza..." />
+      <div class="modal-actions">
+        <button id="btnCloseModal" class="btn btn-secondary" type="button">Đóng</button>
+        <button id="btnSaveApiKey" class="btn btn-primary" type="button">Lưu API Key</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

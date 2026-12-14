@@ -1,0 +1,7 @@
+node_modules/
+.env
+.kombai/
+projects/
+uploads/
+exports/
+split_output/
