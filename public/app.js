@@ -251,7 +251,7 @@ function syncStyleControlsFromConfig() {
   el.cfgYOffset.value = cfg.subtitleYOffset || 0;
   el.valYOffset.textContent = cfg.subtitleYOffset || 0;
 
-  document.querySelectorAll('.pill-group').forEach((group) => {
+  document.querySelectorAll('.pill-group[data-config]').forEach((group) => {
     const key = group.dataset.config;
     group.querySelectorAll('.pill').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.value === cfg[key]);
@@ -652,8 +652,8 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
   };
 });
 
-// Pill style groups
-document.querySelectorAll('.pill-group').forEach((group) => {
+// Pill style groups (only bind groups with data-config so #dubEnabledGroup keeps its dedicated handlers)
+document.querySelectorAll('.pill-group[data-config]').forEach((group) => {
   const key = group.dataset.config;
   group.querySelectorAll('.pill').forEach((pill) => {
     pill.onclick = () => {
