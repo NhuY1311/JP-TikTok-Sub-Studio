@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { probeVideo, extractAudio } from './src/media.js';
 import { analyzeJapaneseVideo } from './src/gemini.js';
+import { generateJapaneseDubbing } from './src/dubbing.js';
 import { exportTikTokVideo } from './src/exporter.js';
 import { DEFAULT_CONFIG, FIXED_BRAND } from './public/shared/renderer.js';
 
@@ -29,16 +30,55 @@ app.use(express.static(PUBLIC_DIR));
 app.use('/projects-media', express.static(PROJECTS_DIR));
 
 const jobs = new Map();
+const JOB_TTL_MS = 30 * 60 * 1000;
+
+function pruneJobs() {
+  const now = Date.now();
+  for (const [id, job] of jobs) {
+    if (job.status !== 'running' && now - job.updatedAt > JOB_TTL_MS) {
+      jobs.delete(id);
+    }
+  }
+  if (jobs.size > 100) {
+    const oldest = [...jobs.entries()]
+      .filter(([, j]) => j.status !== 'running')
+      .sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+    for (const [id] of oldest.slice(0, jobs.size - 100)) {
+      jobs.delete(id);
+    }
+  }
+}
 
 function createJob(type) {
+  pruneJobs();
   const id = crypto.randomUUID();
-  const job = { id, type, status: 'running', progress: 0, message: 'Đang khởi tạo...', result: null, error: null };
+  const job = {
+    id,
+    type,
+    status: 'running',
+    progress: 0,
+    message: 'Đang khởi tạo...',
+    result: null,
+    error: null,
+    updatedAt: Date.now(),
+  };
   jobs.set(id, job);
   return job;
 }
 
+function mergeConfig(base = {}, patch = {}) {
+  return {
+    ...DEFAULT_CONFIG,
+    ...base,
+    ...patch,
+    brandName: FIXED_BRAND.brandName,
+    brandSub: FIXED_BRAND.brandSub,
+  };
+}
+
 function projectDir(id) {
   const safe = String(id).replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safe) throw new Error('Mã project không hợp lệ.');
   return path.join(PROJECTS_DIR, safe);
 }
 
@@ -47,12 +87,7 @@ async function readProject(id) {
   const raw = await fsp.readFile(file, 'utf-8');
   const project = JSON.parse(raw);
   project.logoUrl = DEFAULT_LOGO_URL;
-  project.config = {
-    ...DEFAULT_CONFIG,
-    ...(project.config || {}),
-    brandName: FIXED_BRAND.brandName,
-    brandSub: FIXED_BRAND.brandSub,
-  };
+  project.config = mergeConfig(project.config);
   return project;
 }
 
@@ -73,11 +108,7 @@ const uploadStorage = multer.diskStorage({
   },
   filename: (req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase() || '.mp4';
-    if (file.fieldname === 'logo') {
-      cb(null, `logo${ext}`);
-    } else {
-      cb(null, `source${ext}`);
-    }
+    cb(null, `source${ext}`);
   },
 });
 
@@ -130,6 +161,8 @@ app.post('/api/upload', upload.single('video'), async (req, res) => {
       videoUrl: `/projects-media/${id}/${filename}`,
       logoFilename: null,
       logoUrl: DEFAULT_LOGO_URL,
+      dubFilename: null,
+      dubUrl: null,
       exportFilename: null,
       exportUrl: null,
       meta,
@@ -147,38 +180,6 @@ app.post('/api/upload', upload.single('video'), async (req, res) => {
   }
 });
 
-app.post('/api/projects/:id/logo', upload.single('logo'), async (req, res) => {
-  try {
-    const id = req.params.id;
-    const project = await readProject(id);
-    if (!req.file) return res.status(400).json({ error: 'Chưa chọn ảnh logo.' });
-    const filename = path.basename(req.file.path);
-    project.logoFilename = filename;
-    project.logoUrl = `/projects-media/${id}/${filename}?t=${Date.now()}`;
-    await writeProject(id, project);
-    res.json({ logoUrl: project.logoUrl, logoFilename: filename });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.delete('/api/projects/:id/logo', async (req, res) => {
-  try {
-    const id = req.params.id;
-    const project = await readProject(id);
-    if (project.logoFilename) {
-      const p = path.join(projectDir(id), project.logoFilename);
-      if (fs.existsSync(p)) await fsp.unlink(p);
-    }
-    project.logoFilename = null;
-    project.logoUrl = DEFAULT_LOGO_URL;
-    await writeProject(id, project);
-    res.json({ ok: true, logoUrl: DEFAULT_LOGO_URL });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
 app.get('/api/projects/:id', async (req, res) => {
   try {
     const project = await readProject(req.params.id);
@@ -193,12 +194,7 @@ app.put('/api/projects/:id', async (req, res) => {
     const id = req.params.id;
     const project = await readProject(id);
     if (req.body.config) {
-      project.config = {
-        ...project.config,
-        ...req.body.config,
-        brandName: FIXED_BRAND.brandName,
-        brandSub: FIXED_BRAND.brandSub,
-      };
+      project.config = mergeConfig(project.config, req.body.config);
     }
     if (Array.isArray(req.body.segments)) {
       project.segments = req.body.segments;
@@ -221,6 +217,19 @@ app.post('/api/projects/:id/analyze', async (req, res) => {
     if (!apiKey) {
       return res.status(400).json({ error: 'Vui lòng nhập Gemini API Key trước khi phân tích.' });
     }
+
+    const direction = req.body?.direction || project.config?.direction || 'ja-to-vi';
+    const isDubMode = direction === 'vi-to-ja' || direction === 'en-to-ja';
+    const dubEnabled =
+      typeof req.body?.dubEnabled === 'boolean'
+        ? req.body.dubEnabled
+        : project.config?.dubEnabled !== false;
+    const shouldDub = isDubMode && dubEnabled;
+    const dubVoice = req.body?.dubVoice || project.config?.dubVoice || 'ja-JP-NanamiNeural';
+    const dubRate = Number(req.body?.dubRate || project.config?.dubRate || 1.0);
+
+    project.config = { ...project.config, direction, dubEnabled, dubVoice, dubRate };
+    await writeProject(id, project);
 
     const job = createJob('analyze');
     res.json({ jobId: job.id });
@@ -245,20 +254,50 @@ app.post('/api/projects/:id/analyze', async (req, res) => {
           videoPath,
           audioPath: usableAudio,
           duration: project.meta?.duration || 0,
+          direction,
           onProgress: (msg) => {
             job.message = msg;
-            job.progress = Math.min(90, job.progress + 18);
+            job.progress = Math.min(shouldDub ? 72 : 90, job.progress + 14);
           },
         });
 
+        let finalSegments = analysis.segments;
+        let dubFilename = null;
+        let dubUrl = null;
+
+        if (shouldDub && finalSegments.length > 0) {
+          job.progress = 76;
+          job.message = 'Đang tạo giọng lồng tiếng Nhật tự nhiên...';
+          const dubRes = await generateJapaneseDubbing({
+            segments: finalSegments,
+            workDir: dir,
+            totalDuration: project.meta?.duration || 0,
+            voice: dubVoice,
+            dubRate,
+            onProgress: (pct, msg) => {
+              job.progress = Math.min(98, 76 + Math.round(pct * 0.22));
+              job.message = msg;
+            },
+          });
+          finalSegments = dubRes.segments;
+          dubFilename = dubRes.dubFilename;
+          dubUrl = `/projects-media/${id}/${dubFilename}?t=${Date.now()}`;
+        }
+
         const latest = await readProject(id);
         latest.title_vi = analysis.title_vi || latest.title_vi;
-        latest.segments = analysis.segments;
+        latest.segments = finalSegments;
+        if (dubFilename) {
+          latest.dubFilename = dubFilename;
+          latest.dubUrl = dubUrl;
+        }
         await writeProject(id, latest);
 
         job.status = 'completed';
         job.progress = 100;
-        job.message = `Hoàn tất! Đã tạo ${analysis.segments.length} câu phụ đề.`;
+        job.message = shouldDub
+          ? `Hoàn tất! Đã dịch & lồng tiếng Nhật ${finalSegments.length} câu.`
+          : `Hoàn tất! Đã tạo ${finalSegments.length} câu phụ đề (giữ nguyên âm thanh gốc).`;
         job.result = latest;
       } catch (err) {
         console.error('Analyze error:', err);
@@ -271,12 +310,63 @@ app.post('/api/projects/:id/analyze', async (req, res) => {
   }
 });
 
+app.post('/api/projects/:id/dub', async (req, res) => {
+  try {
+    const id = req.params.id;
+    const project = await readProject(id);
+    if (req.body?.config) {
+      project.config = mergeConfig(project.config, req.body.config);
+    }
+    if (Array.isArray(req.body?.segments)) {
+      project.segments = req.body.segments;
+    }
+    await writeProject(id, project);
+
+    const job = createJob('dub');
+    res.json({ jobId: job.id });
+
+    const dir = projectDir(id);
+    (async () => {
+      try {
+        const dubRes = await generateJapaneseDubbing({
+          segments: project.segments,
+          workDir: dir,
+          totalDuration: project.meta?.duration || 0,
+          voice: project.config?.dubVoice || 'ja-JP-NanamiNeural',
+          dubRate: Number(project.config?.dubRate || 1.0),
+          onProgress: (pct, msg) => {
+            job.progress = pct;
+            job.message = msg;
+          },
+        });
+
+        const latest = await readProject(id);
+        latest.segments = dubRes.segments;
+        latest.dubFilename = dubRes.dubFilename;
+        latest.dubUrl = `/projects-media/${id}/${dubRes.dubFilename}?t=${Date.now()}`;
+        await writeProject(id, latest);
+
+        job.status = 'completed';
+        job.progress = 100;
+        job.message = 'Đã tạo xong giọng lồng tiếng Nhật!';
+        job.result = latest;
+      } catch (err) {
+        console.error('Dub error:', err);
+        job.status = 'failed';
+        job.error = err.message || 'Lỗi tạo giọng lồng tiếng Nhật.';
+      }
+    })();
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/projects/:id/export', async (req, res) => {
   try {
     const id = req.params.id;
     const project = await readProject(id);
     if (req.body?.config) {
-      project.config = { ...project.config, ...req.body.config };
+      project.config = mergeConfig(project.config, req.body.config);
     }
     if (Array.isArray(req.body?.segments)) {
       project.segments = req.body.segments;
@@ -291,6 +381,12 @@ app.post('/api/projects/:id/export', async (req, res) => {
     const exportFilename = `tiktok_sub_${Date.now()}.mp4`;
     const outputPath = path.join(dir, exportFilename);
     const logoPath = DEFAULT_LOGO_PATH;
+    const isDubMode = project.config?.direction === 'vi-to-ja' || project.config?.direction === 'en-to-ja';
+    const shouldDub = isDubMode && project.config?.dubEnabled !== false;
+    const dubAudioPath =
+      shouldDub && project.dubFilename
+        ? path.join(dir, project.dubFilename)
+        : null;
 
     (async () => {
       try {
@@ -302,6 +398,7 @@ app.post('/api/projects/:id/export', async (req, res) => {
           duration: project.meta?.duration || 10,
           hasAudio: project.meta?.hasAudio ?? true,
           logoPath,
+          dubAudioPath,
           onProgress: (pct, frame, total) => {
             job.progress = pct;
             job.message = `Đang xuất video TikTok: ${pct}% (${frame}/${total} frames)`;

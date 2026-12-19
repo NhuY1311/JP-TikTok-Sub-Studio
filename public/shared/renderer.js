@@ -85,6 +85,11 @@ export const FIXED_BRAND = {
 };
 
 export const DEFAULT_CONFIG = {
+  direction: 'ja-to-vi', // 'ja-to-vi' | 'vi-to-ja' | 'en-to-ja'
+  dubEnabled: true, // true = synthesize JP TTS dub; false = subtitle-only (keep original audio/music)
+  dubVoice: 'ja-JP-NanamiNeural',
+  dubRate: 1.0,
+  originalAudioVolume: 0.12, // 0..1 background mix when dubbing
   theme: 'cream',
   layout: 'framed', // 'framed' | 'fullscreen' | 'split'
   highlightStyle: 'karaoke-pill', // 'karaoke-pill' | 'karaoke-fill' | 'shadow-reading'
@@ -176,14 +181,14 @@ function drawRoundedRect(ctx, x, y, w, h, r) {
 }
 
 /**
- * Draws a circular logo badge at top-left.
+ * Draws a circular logo badge at top-left and optional counter pill badge at top-right.
  */
-function drawHeader(ctx, config, theme, activeIndex, totalSegments, logoImage) {
+function drawHeader(ctx, config, theme, activeIndex, totalSegments, logoImage, { skipBrand = false } = {}) {
   if (!config.showHeader && !config.showCounterBadge) return;
 
   const uiFont = config.fontFamilyUI || DEFAULT_CONFIG.fontFamilyUI;
 
-  if (config.showHeader) {
+  if (config.showHeader && !skipBrand) {
     const cx = 128;
     const cy = 128;
     const radius = 62;
@@ -442,18 +447,14 @@ export function drawVideoFrame(ctx, videoEl, config = {}) {
 }
 
 /**
- * Draws the complete UI overlay (frame border, header, subtitle card with Furigana + Karaoke + Romaji + Vietnamese).
- * Works on a transparent canvas (for FFmpeg overlay) OR directly on top of background+video (in browser preview).
- * When assets.punchVideoHole is true (used in FFmpeg export for 'framed' / 'split' layouts),
- * it paints the theme background and punches a crisp anti-aliased rounded cutout where the video sits.
+ * Pre-renders the static export backdrop (gradient, rounded video hole cutout, frame border, logo, brand text)
+ * so FFmpeg export can blit it in one drawImage() instead of recomputing gradients & shadows every frame.
  */
-export function drawOverlayFrame(ctx, project, timeSec, assets = {}) {
-  const cfg = { ...DEFAULT_CONFIG, ...(project?.config || {}) };
+export function drawStaticExportBackdrop(ctx, config = {}, logoImage = null) {
+  const cfg = { ...DEFAULT_CONFIG, ...config };
   const theme = THEMES[cfg.theme] || THEMES.cream;
-  const segments = project?.segments || [];
-  const { activeIndex, activeSegment, nextSegment } = findSegmentAtTime(segments, timeSec);
 
-  if (assets.punchVideoHole && cfg.layout !== 'fullscreen') {
+  if (cfg.layout !== 'fullscreen') {
     drawBackground(ctx, cfg);
     const rect = getVideoRect(cfg.layout);
     ctx.save();
@@ -464,7 +465,6 @@ export function drawOverlayFrame(ctx, project, timeSec, assets = {}) {
     ctx.restore();
   }
 
-  // 1. Frame border for 'framed' layout
   if (cfg.layout === 'framed') {
     const rect = getVideoRect('framed');
     ctx.save();
@@ -475,8 +475,48 @@ export function drawOverlayFrame(ctx, project, timeSec, assets = {}) {
     ctx.restore();
   }
 
+  drawHeader(ctx, { ...cfg, showCounterBadge: false }, theme, -1, 0, logoImage);
+}
+
+/**
+ * Draws the complete UI overlay (frame border, header, subtitle card with Furigana + Karaoke + Romaji + Vietnamese).
+ * Works on a transparent canvas (for FFmpeg overlay) OR directly on top of background+video (in browser preview).
+ * Pass assets.skipStaticBackdrop = true when static backdrop/logo was already blitted via drawStaticExportBackdrop.
+ */
+export function drawOverlayFrame(ctx, project, timeSec, assets = {}) {
+  const cfg = { ...DEFAULT_CONFIG, ...(project?.config || {}) };
+  const theme = THEMES[cfg.theme] || THEMES.cream;
+  const segments = project?.segments || [];
+  const { activeIndex, activeSegment, nextSegment } = findSegmentAtTime(segments, timeSec);
+
+  if (!assets.skipStaticBackdrop) {
+    if (assets.punchVideoHole && cfg.layout !== 'fullscreen') {
+      drawBackground(ctx, cfg);
+      const rect = getVideoRect(cfg.layout);
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-out';
+      drawRoundedRect(ctx, rect.x, rect.y, rect.w, rect.h, rect.radius);
+      ctx.fillStyle = '#000000';
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 1. Frame border for 'framed' layout
+    if (cfg.layout === 'framed') {
+      const rect = getVideoRect('framed');
+      ctx.save();
+      drawRoundedRect(ctx, rect.x, rect.y, rect.w, rect.h, rect.radius);
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = theme.cardBorder;
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
   // 2. Top Header (Logo + Counter Badge)
-  drawHeader(ctx, cfg, theme, activeIndex, segments.length, assets.logoImage || null);
+  drawHeader(ctx, cfg, theme, activeIndex, segments.length, assets.logoImage || null, {
+    skipBrand: Boolean(assets.skipStaticBackdrop),
+  });
 
   // 3. Subtitle Card
   const cardX = 64;

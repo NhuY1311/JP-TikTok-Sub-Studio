@@ -1,4 +1,3 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 import * as z from 'zod';
@@ -19,6 +18,7 @@ const SegmentSchema = z.object({
   furigana: z.string().default(''),
   romaji: z.string().default(''),
   vi: z.string(),
+  source_text: z.string().optional().default(''),
   tokens: z.array(TokenSchema).default([]),
 });
 
@@ -45,7 +45,8 @@ const RESPONSE_JSON_SCHEMA = {
           jp: { type: 'string', description: 'Natural Japanese sentence/phrase (Kanji + Kana).' },
           furigana: { type: 'string', description: 'Full hiragana reading of the segment.' },
           romaji: { type: 'string', description: 'Natural Hepburn romaji reading with spaces between words.' },
-          vi: { type: 'string', description: 'Natural, concise Vietnamese translation.' },
+          vi: { type: 'string', description: 'Natural, concise Vietnamese translation (or Vietnamese transcript when source is Vietnamese).' },
+          source_text: { type: 'string', description: 'Original source speech transcript (especially for English-to-Japanese mode).' },
           tokens: {
             type: 'array',
             description: 'Word/morpheme tokens making up jp, with per-word timing for karaoke highlighting.',
@@ -99,13 +100,16 @@ async function uploadAndWait(ai, filePath, mimeType) {
 
   let current = await ai.files.get({ name: uploaded.name || '' });
   let attempts = 0;
-  while (current.state === 'PROCESSING' && attempts < 60) {
+  while (current.state === 'PROCESSING' && attempts < 24) {
     await new Promise((r) => setTimeout(r, 2500));
     current = await ai.files.get({ name: uploaded.name || '' });
     attempts++;
   }
   if (current.state === 'FAILED') {
-    throw new Error('Gemini file processing failed.');
+    throw new Error('Gemini xử lý file thất bại.');
+  }
+  if (current.state === 'PROCESSING') {
+    throw new Error('Gemini xử lý file quá lâu (timeout 60s). Vui lòng thử lại.');
   }
   return current;
 }
@@ -197,6 +201,7 @@ function normalizeSegments(rawSegments, durationSec) {
       furigana: String(seg.furigana || '').trim(),
       romaji: String(seg.romaji || '').trim(),
       vi: String(seg.vi || '').trim(),
+      source_text: String(seg.source_text || '').trim(),
       tokens: normTokens,
     });
   }
@@ -204,25 +209,190 @@ function normalizeSegments(rawSegments, durationSec) {
   return cleaned;
 }
 
+const MODEL_CANDIDATES = [
+  { model: 'gemini-3.1-flash-lite', thinking: 'minimal' },
+  { model: 'gemini-3.5-flash-lite', thinking: 'minimal' },
+  { model: 'gemini-4-hydrogen', thinking: 'low' },
+];
+
+function isRetryableModelError(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  const status = Number(err?.status || err?.statusCode || 0);
+  return (
+    status === 429 ||
+    status >= 500 ||
+    msg.includes('429') ||
+    msg.includes('503') ||
+    msg.includes('rate limit') ||
+    msg.includes('high demand') ||
+    msg.includes('unavailable') ||
+    msg.includes('timeout') ||
+    msg.includes('aborted')
+  );
+}
+
+function chunkWordTimings(words, maxChunkSec = 55, maxWords = 110) {
+  if (!words.length) return [];
+  const chunks = [];
+  let current = [];
+  let chunkStart = words[0].start;
+
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const prev = current[current.length - 1];
+    const gap = prev ? w.start - prev.end : 0;
+    const elapsed = w.end - chunkStart;
+
+    const shouldBreak =
+      current.length > 0 &&
+      (current.length >= maxWords ||
+        elapsed >= maxChunkSec ||
+        (elapsed >= maxChunkSec * 0.65 && gap >= 0.35));
+
+    if (shouldBreak) {
+      chunks.push(current);
+      current = [];
+      chunkStart = w.start;
+    }
+    current.push(w);
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+function buildCompactWords(words) {
+  return JSON.stringify(words.map((w) => [Number(w.start.toFixed(2)), Number(w.end.toFixed(2)), w.text]));
+}
+
+function buildDirectionPrompt({ isViToJa, isEnToJa, duration, wordBlock, chunkLabel = '' }) {
+  const rangeNote = chunkLabel ? ` (section ${chunkLabel})` : '';
+  if (isViToJa) {
+    return `You are an expert Vietnamese-to-Japanese video dubbing translator and TikTok language educator.
+
+Translate this Vietnamese speech${rangeNote} (video duration: ${duration.toFixed(2)}s) into natural spoken Japanese suitable for voice dubbing.
+${wordBlock}
+Task:
+1. Group ALL words in this section from start to end (do NOT stop early or skip later words) into natural, concise TikTok segments (roughly 1.5–4.5 seconds each).
+2. Translate each Vietnamese segment into natural, conversational spoken Japanese that fits comfortably inside [start, end].
+3. For each segment, output:
+   - start, end (seconds, strictly aligned to the word timestamps)
+   - vi: accurate Vietnamese transcript
+   - source_text: same as vi
+   - jp: natural spoken Japanese translation (Kanji + Kana, proper punctuation)
+   - furigana: full hiragana reading of jp
+   - romaji: clean Hepburn romaji with spaces between words
+   - tokens: word/morpheme tokens concatenating exactly to jp; furigana="" if no Kanji; monotonic start/end inside [segment.start, segment.end].
+Never exceed ${duration > 0 ? duration.toFixed(2) : 'video duration'} seconds. Do NOT invent quiz options.`;
+  }
+  if (isEnToJa) {
+    return `You are an expert English-to-Japanese video dubbing translator and TikTok language educator for Vietnamese learners.
+
+Translate this English speech${rangeNote} (video duration: ${duration.toFixed(2)}s) into natural spoken Japanese suitable for voice dubbing, plus concise Vietnamese meaning.
+${wordBlock}
+Task:
+1. Group ALL words in this section from start to end (do NOT stop early or skip later words) into natural, concise TikTok segments (roughly 1.5–4.5 seconds each).
+2. For each segment, output:
+   - start, end (seconds, strictly aligned to the word timestamps)
+   - source_text: accurate English transcript
+   - vi: natural, concise Vietnamese translation
+   - jp: natural spoken Japanese translation (Kanji + Kana, proper punctuation)
+   - furigana: full hiragana reading of jp
+   - romaji: clean Hepburn romaji with spaces between words
+   - tokens: word/morpheme tokens concatenating exactly to jp; furigana="" if no Kanji; monotonic start/end inside [segment.start, segment.end].
+Never exceed ${duration > 0 ? duration.toFixed(2) : 'video duration'} seconds. Do NOT invent quiz options.`;
+  }
+  return `You are an expert Japanese-Vietnamese language educator creating TikTok-ready synchronized Furigana karaoke subtitles.
+
+Convert this Japanese speech${rangeNote} (video duration: ${duration.toFixed(2)}s) into short TikTok subtitle segments with Furigana, Romaji, and Vietnamese translation.
+${wordBlock}
+Task:
+1. Group ALL words in this section from start to end (do NOT stop early or skip later words) into short TikTok subtitle segments (4–16 Japanese characters per segment, max ~5s).
+2. For each segment, output:
+   - start, end (seconds, strictly aligned to the word timestamps)
+   - jp: natural Japanese text (Kanji + Kana, proper punctuation)
+   - furigana: full hiragana reading of the entire segment
+   - romaji: clean Hepburn romaji with spaces between words
+   - vi: natural, accurate Vietnamese translation
+   - tokens: word/morpheme tokens concatenating exactly to jp; furigana="" if no Kanji; exact monotonic start/end inside [segment.start, segment.end].
+Never exceed ${duration > 0 ? duration.toFixed(2) : 'video duration'} seconds. Do NOT invent quiz options.`;
+}
+
+async function callWithFallback(ai, input, onProgress, labelPrefix = '', preferredState = { model: MODEL_CANDIDATES[0].model }, timeoutMs = 30_000) {
+  const orderedCandidates = [
+    ...MODEL_CANDIDATES.filter((c) => c.model === preferredState.model),
+    ...MODEL_CANDIDATES.filter((c) => c.model !== preferredState.model),
+  ];
+  let lastErr = null;
+  for (let idx = 0; idx < orderedCandidates.length; idx++) {
+    const cand = orderedCandidates[idx];
+    let timer;
+    try {
+      onProgress(`${labelPrefix}(${cand.model})...`);
+      const apiPromise = ai.interactions.create({
+        model: cand.model,
+        input,
+        generation_config: { thinking_level: cand.thinking },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: RESPONSE_JSON_SCHEMA,
+        },
+      });
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Timeout waiting for ${cand.model} after ${Math.round(timeoutMs / 1000)}s`)),
+          timeoutMs
+        );
+      });
+      const interaction = await Promise.race([apiPromise, timeoutPromise]);
+      clearTimeout(timer);
+      const rawText = (interaction.output_text || '{}')
+        .trim()
+        .replace(/^```json\s*/i, '')
+        .replace(/```$/i, '')
+        .trim();
+      const parsed = AnalysisResultSchema.parse(JSON.parse(rawText));
+      preferredState.model = cand.model;
+      return parsed;
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+      if (!isRetryableModelError(err) || idx === orderedCandidates.length - 1) {
+        throw err;
+      }
+      console.warn(`Model ${cand.model} unavailable (${err?.status || err?.message}), falling back...`);
+    }
+  }
+  throw lastErr || new Error('Không thể gọi Gemini API.');
+}
+
 /**
- * Analyzes a Japanese video using Gemini API:
+ * Analyzes a video using Gemini API:
  * 1) Extracts word-level timestamps via gemini-3.5-transcribe (when audio exists)
- * 2) Generates segmented Furigana, Romaji, Karaoke tokens, and Vietnamese translation via gemini-4-hydrogen
+ * 2) Generates complete Furigana, Romaji, Karaoke tokens, and translations via fast chunked calls
  */
 export async function analyzeJapaneseVideo({
   apiKey,
   videoPath,
   audioPath = null,
   duration = 0,
+  direction = 'ja-to-vi',
   onProgress = () => {},
 }) {
   if (!apiKey) {
     throw new Error('Thiếu GEMINI_API_KEY. Vui lòng nhập API key trong cài đặt.');
   }
+  const isViToJa = direction === 'vi-to-ja';
+  const isEnToJa = direction === 'en-to-ja';
+  const asrLang = isViToJa ? 'vi-VN' : isEnToJa ? 'en-US' : 'ja-JP';
 
   const ai = new GoogleGenAI({
     apiKey,
-    httpOptions: { apiVersion: 'v1beta', timeout: 300_000 },
+    httpOptions: {
+      apiVersion: 'v1beta',
+      timeout: 45_000,
+      retryOptions: { attempts: 1 },
+    },
   });
 
   const uploadedHandles = [];
@@ -238,7 +408,13 @@ export async function analyzeJapaneseVideo({
       audioFile = await uploadAndWait(ai, audioPath, 'audio/mpeg');
       uploadedHandles.push(audioFile.name);
 
-      onProgress('Đang nhận diện giọng nói tiếng Nhật theo từng từ...');
+      onProgress(
+        isViToJa
+          ? 'Đang nhận diện giọng nói tiếng Việt theo từng từ...'
+          : isEnToJa
+          ? 'Đang nhận diện giọng nói tiếng Anh theo từng từ...'
+          : 'Đang nhận diện giọng nói tiếng Nhật theo từng từ...'
+      );
       try {
         const asrInteraction = await ai.interactions.create({
           model: 'gemini-3.5-transcribe',
@@ -251,7 +427,7 @@ export async function analyzeJapaneseVideo({
           ],
           generation_config: {
             transcription_config: {
-              language_codes: ['ja-JP'],
+              language_codes: [asrLang],
               mode: {
                 type: 'verbatim',
                 timestamp_granularities: ['word'],
@@ -266,117 +442,101 @@ export async function analyzeJapaneseVideo({
       }
     }
 
-    // Stage 2: Reuse lightweight audio file when speech was transcribed (saves huge upload/token overhead),
-    // and only upload full video if no speech transcript was detected (e.g. silent video with on-screen text).
-    let mediaInput;
-    if (audioFile && (transcriptText.trim().length > 0 || wordTimings.length > 0)) {
-      mediaInput = {
-        type: 'audio',
-        uri: audioFile.uri,
-        mime_type: audioFile.mimeType || 'audio/mpeg',
-      };
-    } else {
-      onProgress('Đang tải video lên Gemini để phân tích Furigana & dịch tiếng Việt...');
-      const videoFile = await uploadAndWait(ai, videoPath, getMimeType(videoPath));
-      uploadedHandles.push(videoFile.name);
-      mediaInput = {
-        type: 'video',
-        uri: videoFile.uri,
-        mime_type: videoFile.mimeType || 'video/mp4',
-      };
-    }
+    // Stage 2A: Fast chunked text-only structuring when wordTimings succeeded (covers 100% of long videos fast!)
+    const preferredState = { model: MODEL_CANDIDATES[0].model };
+    let titleVi = 'Học tiếng Nhật qua Video';
+    let rawSegments = [];
 
-    onProgress('Đang tách câu, gắn Furigana, Romaji & đồng bộ Karaoke...');
+    if (wordTimings.length > 0) {
+      const chunks = chunkWordTimings(wordTimings, 75, 130);
+      const results = new Array(chunks.length);
+      let completed = 0;
 
-    const wordTimingSummary =
-      wordTimings.length > 0
-        ? `\nWord-level ASR timestamps (in seconds) from audio:\n${JSON.stringify(
-            wordTimings.slice(0, 400)
-          )}\nRaw ASR transcript:\n${transcriptText}\n`
-        : transcriptText
-        ? `\nASR transcript:\n${transcriptText}\n`
-        : '';
+      // Process 2 chunks concurrently (fast while gentle on Free Tier RPM)
+      for (let base = 0; base < chunks.length; base += 2) {
+        const batch = chunks.slice(base, base + 2);
+        await Promise.all(
+          batch.map(async (chunk, offset) => {
+            const i = base + offset;
+            const cStart = chunk[0].start.toFixed(1);
+            const cEnd = chunk[chunk.length - 1].end.toFixed(1);
+            const wordBlock = `Word timestamps [start,end,"word"]:\n${buildCompactWords(chunk)}\n`;
+            const prompt = buildDirectionPrompt({
+              isViToJa,
+              isEnToJa,
+              duration,
+              wordBlock,
+              chunkLabel: `${cStart}s–${cEnd}s (${i + 1}/${chunks.length})`,
+            });
 
-    const prompt = `You are an expert Japanese-Vietnamese language educator creating TikTok-ready synchronized Furigana karaoke subtitles.
-
-Analyze the uploaded Japanese video (total duration: ${duration.toFixed(2)}s) — listen carefully to all Japanese speech and also read any prominent on-screen Japanese text if speech is sparse.
-${wordTimingSummary}
-Task:
-1. Break the Japanese speech into short, natural TikTok subtitle segments (ideally 4 to 16 Japanese characters per segment, 1-2 lines max on mobile, never exceeding ~5 seconds per segment).
-2. For each segment, output:
-   - start, end (in seconds, strictly aligned to the actual spoken audio timestamps / ASR word offsets)
-   - jp: natural Japanese text (Kanji + Kana, proper punctuation)
-   - furigana: full hiragana reading of the entire segment
-   - romaji: clean Hepburn romaji with spaces between words (lowercase, macrons or standard aa/ii/uu/ee/oo/ou)
-   - vi: natural, accurate, idiomatic Vietnamese translation
-   - tokens: break jp into word/morpheme tokens (e.g., content words + particles). Each token MUST have:
-     * surface: exact substring from jp (concatenating all token surfaces equals jp without losing characters)
-     * furigana: hiragana reading ONLY if surface contains Kanji (otherwise empty string "")
-     * romaji: Hepburn romaji for that token
-     * start, end: exact start and end timestamps in seconds synced to the spoken audio (monotonically increasing within [segment.start, segment.end]).
-
-Important rules:
-- Use the word-level ASR timestamps above as your primary timing anchor whenever available.
-- Ensure timestamps never exceed ${duration > 0 ? duration.toFixed(2) : 'the video duration'} seconds.
-- Do NOT invent quiz options or commentary; transcribe and translate only what is actually spoken/shown in the video.`;
-
-    const modelCandidates = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
-    let interaction = null;
-    let lastErr = null;
-
-    for (const modelName of modelCandidates) {
-      try {
-        onProgress(`Đang tách câu, gắn Furigana & dịch (${modelName})...`);
-        interaction = await ai.interactions.create({
-          model: modelName,
-          input: [
-            mediaInput,
-            { type: 'text', text: prompt },
-          ],
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: RESPONSE_JSON_SCHEMA,
-          },
-        });
-        break;
-      } catch (err) {
-        lastErr = err;
-        const msg = String(err?.message || '').toLowerCase();
-        const status = Number(err?.status || err?.statusCode || 0);
-        const isRetryable =
-          status === 429 ||
-          status >= 500 ||
-          msg.includes('429') ||
-          msg.includes('503') ||
-          msg.includes('rate limit') ||
-          msg.includes('high demand') ||
-          msg.includes('unavailable') ||
-          msg.includes('timeout');
-        if (!isRetryable || modelName === modelCandidates[modelCandidates.length - 1]) {
-          throw err;
-        }
-        console.warn(`Model ${modelName} unavailable (${status || err.message}), falling back to next model...`);
+            const parsed = await callWithFallback(
+              ai,
+              prompt,
+              onProgress,
+              chunks.length > 1
+                ? `Đang dịch & gắn Furigana đoạn ${Math.min(chunks.length, completed + 1)}/${chunks.length} (${cStart}s–${cEnd}s) `
+                : 'Đang tách câu, gắn Furigana & dịch ',
+              preferredState,
+              30_000
+            );
+            completed++;
+            results[i] = parsed;
+          })
+        );
       }
+
+      results.forEach((parsed, i) => {
+        if (!parsed) return;
+        if (i === 0 && parsed.title_vi) titleVi = parsed.title_vi;
+        rawSegments.push(...parsed.segments);
+      });
+    } else {
+      // Stage 2B: Multimodal fallback when ASR produced no words (silent video / music-heavy clip)
+      let mediaInput;
+      if (audioFile && transcriptText.trim().length > 0) {
+        mediaInput = {
+          type: 'audio',
+          uri: audioFile.uri,
+          mime_type: audioFile.mimeType || 'audio/mpeg',
+        };
+      } else {
+        onProgress('Đang tải video lên Gemini để phân tích...');
+        const videoFile = await uploadAndWait(ai, videoPath, getMimeType(videoPath));
+        uploadedHandles.push(videoFile.name);
+        mediaInput = {
+          type: 'video',
+          uri: videoFile.uri,
+          mime_type: videoFile.mimeType || 'video/mp4',
+        };
+      }
+
+      const wordBlock = transcriptText ? `ASR transcript:\n${transcriptText}\n` : '';
+      const prompt = buildDirectionPrompt({ isViToJa, isEnToJa, duration, wordBlock });
+      const parsed = await callWithFallback(
+        ai,
+        [mediaInput, { type: 'text', text: prompt }],
+        onProgress,
+        'Đang tách câu, gắn Furigana & dịch ',
+        preferredState,
+        45_000
+      );
+      titleVi = parsed.title_vi || titleVi;
+      rawSegments = parsed.segments;
     }
 
-    if (!interaction) {
-      throw lastErr || new Error('Không thể gọi Gemini API.');
-    }
-
-    const rawText = (interaction.output_text || '{}')
-      .trim()
-      .replace(/^```json\s*/i, '')
-      .replace(/```$/i, '')
-      .trim();
-    const parsed = AnalysisResultSchema.parse(JSON.parse(rawText));
-    const segments = normalizeSegments(parsed.segments, duration);
+    const segments = normalizeSegments(rawSegments, duration);
 
     return {
-      title_vi: parsed.title_vi,
+      title_vi: titleVi,
       segments,
       wordTimingsCount: wordTimings.length,
     };
+  } catch (outerErr) {
+    const rawMsg = String(outerErr?.message || outerErr || '');
+    if (rawMsg.includes('ACCOUNT_STATE_INVALID') || rawMsg.includes('service account is deleted or disabled') || outerErr?.status === 401) {
+      throw new Error('API Key Gemini hiện tại đã bị vô hiệu hóa hoặc tài khoản liên kết đã bị xóa (401 ACCOUNT_STATE_INVALID). Vui lòng tạo API Key mới tại aistudio.google.com rồi bấm "Cài đặt Gemini API Key" để cập nhật.');
+    }
+    throw outerErr;
   } finally {
     // Best-effort cleanup of uploaded Gemini Files
     for (const name of uploadedHandles) {
@@ -389,5 +549,3 @@ Important rules:
     }
   }
 }
-
-export { fs };

@@ -10,6 +10,8 @@ import {
   DEFAULT_CONFIG,
   FIXED_BRAND,
   drawOverlayFrame,
+  drawStaticExportBackdrop,
+  findSegmentAtTime,
   getVideoRect,
 } from '../public/shared/renderer.js';
 
@@ -103,6 +105,7 @@ export async function exportTikTokVideo({
   duration,
   hasAudio = true,
   logoPath = null,
+  dubAudioPath = null,
   onProgress = () => {},
 }) {
   ensureFontsRegistered();
@@ -144,7 +147,11 @@ export async function exportTikTokVideo({
     },
   };
 
-  const filterComplex = buildFilterComplex(cfg.layout, cfg.videoFit, playbackRate);
+  const isDubMode = cfg.direction === 'vi-to-ja' || cfg.direction === 'en-to-ja';
+  const useDub = Boolean(isDubMode && cfg.dubEnabled !== false && dubAudioPath && fs.existsSync(dubAudioPath));
+  const origVol = Math.max(0, Math.min(1, Number(cfg.originalAudioVolume ?? 0.12)));
+
+  let filterComplex = buildFilterComplex(cfg.layout, cfg.videoFit, playbackRate);
 
   const ffmpegArgs = [
     '-y',
@@ -156,20 +163,37 @@ export async function exportTikTokVideo({
     '-i', 'pipe:0',
   ];
 
-  if (!hasAudio) {
+  if (useDub) {
+    ffmpegArgs.push('-i', dubAudioPath);
+  } else if (!hasAudio) {
     ffmpegArgs.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
   }
 
-  ffmpegArgs.push('-filter_complex', filterComplex, '-map', '[out]');
+  const tempoFilter = playbackRate !== 1.0 ? `,atempo=${playbackRate.toFixed(3)}` : '';
 
-  if (hasAudio) {
-    ffmpegArgs.push('-map', '0:a?');
+  if (useDub && hasAudio && origVol > 0.01) {
+    filterComplex +=
+      `;[0:a]volume=${origVol.toFixed(2)}[origa];` +
+      `[2:a]volume=1.0[duba];` +
+      `[origa][duba]amix=inputs=2:duration=longest:normalize=0${tempoFilter}[aout]`;
+    ffmpegArgs.push('-filter_complex', filterComplex, '-map', '[out]', '-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
+  } else if (useDub) {
+    ffmpegArgs.push('-filter_complex', filterComplex, '-map', '[out]', '-map', '2:a');
     if (playbackRate !== 1.0) {
       ffmpegArgs.push('-filter:a', `atempo=${playbackRate.toFixed(3)}`);
     }
     ffmpegArgs.push('-c:a', 'aac', '-b:a', '192k');
   } else {
-    ffmpegArgs.push('-map', '2:a', '-c:a', 'aac', '-b:a', '128k', '-shortest');
+    ffmpegArgs.push('-filter_complex', filterComplex, '-map', '[out]');
+    if (hasAudio) {
+      ffmpegArgs.push('-map', '0:a?');
+      if (playbackRate !== 1.0) {
+        ffmpegArgs.push('-filter:a', `atempo=${playbackRate.toFixed(3)}`);
+      }
+      ffmpegArgs.push('-c:a', 'aac', '-b:a', '192k');
+    } else {
+      ffmpegArgs.push('-map', '2:a', '-c:a', 'aac', '-b:a', '128k', '-shortest');
+    }
   }
 
   ffmpegArgs.push(
@@ -181,6 +205,39 @@ export async function exportTikTokVideo({
     '-r', String(fps),
     outputPath
   );
+
+  // Pre-render static backdrop (background gradient + video hole cutout + border + logo + brand text) once
+  const staticCanvas = createCanvas(CANVAS_WIDTH, CANVAS_HEIGHT);
+  const staticCtx = staticCanvas.getContext('2d');
+  drawStaticExportBackdrop(staticCtx, nodeProject.config, logoImage);
+
+  // Cache identical consecutive frames (gaps, static cards, unchanged token+bar)
+  const segments = nodeProject.segments || [];
+  const computeFrameKey = (t) => {
+    const { activeIndex, activeSegment, nextSegment } = findSegmentAtTime(segments, t);
+    if (!activeSegment) {
+      return `none:${nextSegment ? nextSegment.id || nextSegment.jp : ''}`;
+    }
+    const tokens = activeSegment.tokens || [];
+    let tokIdx = -1;
+    let tokBucket = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const tk = tokens[i];
+      if (t >= (tk.start ?? activeSegment.start) && t <= (tk.end ?? activeSegment.end)) {
+        tokIdx = i;
+        if (cfg.highlightStyle === 'karaoke-fill' || cfg.highlightStyle === 'shadow-reading') {
+          const td = Math.max(0.05, (tk.end ?? activeSegment.end) - (tk.start ?? activeSegment.start));
+          tokBucket = Math.round(((t - (tk.start ?? activeSegment.start)) / td) * 20);
+        }
+        break;
+      }
+    }
+    const segDur = Math.max(0.1, activeSegment.end - activeSegment.start);
+    const barBucket = cfg.showProgressBar
+      ? Math.round(((t - activeSegment.start) / segDur) * 180)
+      : 0;
+    return `seg:${activeIndex}:${tokIdx}:${tokBucket}:${barBucket}`;
+  };
 
   await new Promise((resolve, reject) => {
     const ff = spawn(ffmpegPath, ffmpegArgs, { stdio: ['pipe', 'ignore', 'pipe'] });
@@ -199,18 +256,26 @@ export async function exportTikTokVideo({
 
     (async () => {
       try {
+        let prevKey = null;
+        let cachedBuffer = null;
+
         for (let frameIdx = 0; frameIdx < totalFrames; frameIdx++) {
           const outTime = frameIdx / fps;
           const sourceTime = Math.min(duration, outTime * playbackRate);
+          const key = computeFrameKey(sourceTime);
 
-          ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-          drawOverlayFrame(ctx, nodeProject, sourceTime, {
-            logoImage,
-            punchVideoHole: true,
-          });
+          if (key !== prevKey || !cachedBuffer) {
+            ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+            ctx.drawImage(staticCanvas, 0, 0);
+            drawOverlayFrame(ctx, nodeProject, sourceTime, {
+              logoImage,
+              skipStaticBackdrop: true,
+            });
+            cachedBuffer = Buffer.from(canvas.data());
+            prevKey = key;
+          }
 
-          const rawBuffer = canvas.data();
-          const ok = ff.stdin.write(rawBuffer);
+          const ok = ff.stdin.write(cachedBuffer);
           if (!ok) {
             await new Promise((r) => ff.stdin.once('drain', r));
           }

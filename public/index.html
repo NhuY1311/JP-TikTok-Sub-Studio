@@ -43,7 +43,7 @@
         <canvas id="previewCanvas" width="1080" height="1920"></canvas>
         <div id="emptyDropZone" class="empty-dropzone">
           <div class="drop-icon">🎬</div>
-          <h3>Kéo thả video tiếng Nhật vào đây</h3>
+          <h3>Kéo thả video vào đây (Nhật / Việt / Anh)</h3>
           <p>Hỗ trợ MP4, MOV, WebM (video ngang, vuông hoặc dọc 9:16)</p>
           <label class="btn btn-primary" style="margin-top: 12px; cursor: pointer;">
             <input id="videoInputCenter" type="file" accept="video/*" hidden />
@@ -53,6 +53,7 @@
       </div>
 
       <video id="sourceVideo" playsinline crossorigin="anonymous" hidden></video>
+      <audio id="dubAudio" preload="auto" crossorigin="anonymous" hidden></audio>
 
       <div class="transport-bar">
         <button id="btnPlayPause" class="btn btn-icon" disabled title="Phát / Tạm dừng">▶</button>
@@ -91,6 +92,51 @@
 
       <!-- TAB 1: SUBTITLES -->
       <div id="tab-subtitles" class="tab-content active">
+        <div class="mode-bar">
+          <div class="pill-group" data-config="direction">
+            <button type="button" class="pill active" data-value="ja-to-vi">🇯🇵 Nhật → Việt</button>
+            <button type="button" class="pill" data-value="vi-to-ja">🇻🇳 Việt → Nhật (Lồng tiếng)</button>
+            <button type="button" class="pill" data-value="en-to-ja">🇺🇸 Anh → Nhật (Lồng tiếng)</button>
+          </div>
+        </div>
+
+        <div id="dubPanel" class="dub-panel hidden">
+          <div class="pill-group" id="dubEnabledGroup">
+            <button type="button" class="pill active" id="btnDubOn">🔊 Có lồng tiếng Nhật (TTS)</button>
+            <button type="button" class="pill" id="btnDubOff">🎵 Chỉ phụ đề · Giữ âm thanh gốc (Karaoke / Nhạc)</button>
+          </div>
+          <div id="dubControlsWrap" class="dub-controls">
+            <div class="dub-field">
+              <label>Giọng lồng tiếng Nhật</label>
+              <select id="cfgDubVoice" class="input-field">
+                <option value="ja-JP-NanamiNeural">Nanami (Nữ · Tự nhiên)</option>
+                <option value="ja-JP-KeitaNeural">Keita (Nam · Tự nhiên)</option>
+              </select>
+            </div>
+            <div class="dub-field">
+              <label>Tốc độ đọc Nhật</label>
+              <select id="cfgDubRate" class="input-field">
+                <option value="0.9">0.9x (Chậm)</option>
+                <option value="1" selected>1.0x (Chuẩn)</option>
+                <option value="1.1">1.1x (Nhanh nhẹ)</option>
+                <option value="1.2">1.2x (Nhanh)</option>
+              </select>
+            </div>
+            <div class="dub-field">
+              <label>Âm lượng video gốc</label>
+              <select id="cfgOrigVol" class="input-field">
+                <option value="0">0% (Tắt hẳn tiếng gốc)</option>
+                <option value="0.12" selected>12% (Giữ nhạc nền nhẹ)</option>
+                <option value="0.25">25% (Nền vừa)</option>
+              </select>
+            </div>
+            <button id="btnRegenerateDub" class="btn btn-secondary" type="button" disabled>
+              🎙️ Tạo lại giọng Nhật
+            </button>
+          </div>
+          <div id="dubStatusText" class="dub-status">Chưa có âm thanh lồng tiếng Nhật.</div>
+        </div>
+
         <div class="ai-toolbar">
           <button id="btnAnalyzeAI" class="btn btn-primary" disabled>
             ✨ Tự động nghe, gắn Furigana &amp; dịch (Gemini AI)
@@ -165,8 +211,6 @@
                 <img src="/assets/ippo-logo.jpg" alt="IPPO Logo" style="width:40px;height:40px;border-radius:50%;object-fit:cover;border:1px solid rgba(255,232,204,0.25);" />
                 <span style="font-size:12px;color:#b5a391;">IPPO NIHONGO (Đã fix cứng)</span>
               </div>
-              <input id="logoInput" type="file" accept="image/*" hidden />
-              <button id="btnClearLogo" type="button" hidden></button>
             </div>
             <div>
               <label class="group-label">Tốc độ khi xuất video</label>

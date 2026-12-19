@@ -5,6 +5,21 @@ import ffprobeStatic from 'ffprobe-static';
 
 const execFileAsync = promisify(execFile);
 const ffprobePath = ffprobeStatic.path;
+const EXEC_OPTS = { maxBuffer: 10 * 1024 * 1024 };
+
+/**
+ * Probes media duration (seconds) using ffprobe.
+ */
+export async function probeDuration(filePath) {
+  const { stdout } = await execFileAsync(ffprobePath, [
+    '-v', 'quiet',
+    '-print_format', 'json',
+    '-show_format',
+    filePath,
+  ], EXEC_OPTS);
+  const data = JSON.parse(stdout);
+  return Number(data.format?.duration || 0);
+}
 
 /**
  * Probes video metadata (duration, resolution, fps, audio presence) using ffprobe.
@@ -16,7 +31,7 @@ export async function probeVideo(filePath) {
     '-show_format',
     '-show_streams',
     filePath,
-  ]);
+  ], EXEC_OPTS);
 
   const data = JSON.parse(stdout);
   const videoStream = (data.streams || []).find((s) => s.codec_type === 'video');
@@ -52,6 +67,6 @@ export async function extractAudio(videoPath, outAudioPath) {
     '-ar', '16000',
     '-b:a', '64k',
     outAudioPath,
-  ]);
+  ], EXEC_OPTS);
   return outAudioPath;
 }
